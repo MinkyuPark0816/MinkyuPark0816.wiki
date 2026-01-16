@@ -20,7 +20,7 @@ The same workflow applies to real-world ATen operators. Later sections discuss a
 - [Introduction](#Introduction)
 - [Toy Example: `_foobar` as a Dummy ATen Op](#toy-example-_foobar-as-a-dummy-aten-op)
 - [Step 1 — Create `mlir_<op>_template.py`](#step-1--create-mlir_op_templatepy)
-- [Step 2 — Add a Custom Lowering in `mlir_lowering.py`](#step-2--add-a-custom-lowering-in-mlir_loweringpy)
+- [Step 2 — Add a Custom Lowering fuction in `mlir_lowering.py`](#step-2--add-a-custom-lowering-function-in-mlir_loweringpy)
 - [Step 3 — Register the Lowering via `lowerings.update(...)`](#step-3--register-the-lowering-via-loweringsupdate)
 - [Step 4 — Add a Test (`test_<op>.py`)](#step-4--add-a-test-test_oppy)
 <!-- - [Verifying the MLIR Output](#verifying-the-mlir-output) -->
@@ -68,7 +68,7 @@ By the end of this guide, you will understand:
 
 From the PyTorch C++ API, `_foobar` has the following signature:
 
-- `at::_foobar(const Tensor& self, bool arg1=true, bool arg2=true, bool arg3=true)`
+* `at::_foobar(const Tensor& self, bool arg1=true, bool arg2=true, bool arg3=true)`
 
 In other words, it takes:
 - one input tensor (`self`)
@@ -302,6 +302,156 @@ And returns the final MLIR string that will be consumed by the kernel.
         return code
 ```
 
+### Full `mlir_foobar_template.py`
+
+Copy-paste the full reference implementation below to create `mlir_foobar_template.py`.
+
+```
+from typing import List, Optional
+import sympy
+
+from PyTorchSimFrontend.mlir.mlir_template import MLIRTemplate, MLIRTemplateKernel
+from torch._inductor.ir import IRNode, Buffer
+from PyTorchSimFrontend.mlir import mlir_common
+
+
+TEMPLATE = r"""
+{{kernel.def_global_vars()}}
+
+func.func @{{ KERNEL_NAME }} {{kernel.def_kernel(inputs=[X], outputs=[Y], names_str="X, Y", input_reorder=input_reorder)}} {
+  %M_const = arith.constant {{ M }} : index
+  %TILE_const = arith.constant {{ TILE }} : index
+  affine.for %index0 = 0 to {{ M }} step {{ TILE }} {
+    affine.for %t = 0 to {{ TILE }} step 1 {
+      %g = arith.addi %index0, %t : index
+      %cond = arith.cmpi slt, %g, %M_const : index
+      scf.if %cond {
+        %val = memref.load %X[%g] : {{ X_flat_mlir_shape }}
+        memref.store %val, %Y[%g] : {{ Y_flat_mlir_shape }}
+      }
+    }
+  } { outer_loop=true }
+  return
+}
+"""
+
+class MLIRFoobarTemplate(MLIRTemplate):
+
+    def __init__(self, input_nodes: List[IRNode], layout, input_reorder=None):
+        # Initialize the MLIR template with the kernel name and input/output nodes.
+        super().__init__("kernel", input_nodes, layout, input_reorder)
+
+    def render(self,
+               kernel: MLIRTemplateKernel,
+               template_buffer_node = None,
+               epilogue_nodes: Optional[List[IRNode]] = None,
+               prologue_nodes: Optional[List[IRNode]] = None,
+               tile_info = None,
+               **kwargs):
+        """Render the MLIR code for the `torch._foobar()` operation.
+
+        This method generates the MLIR code by filling in the placeholders in the
+        `TEMPLATE` string with the appropriate values for the input/output tensors,
+        tile sizes, and other parameters.
+        """
+        if template_buffer_node is not None:
+            self.output_node = template_buffer_node  
+        if epilogue_nodes is not None and len(epilogue_nodes) > 0:
+            self.output_node = epilogue_nodes[-1]  
+
+        X = self.input_nodes[0] 
+        Y = self.output_node  
+
+        M = Y.get_numel() 
+        TILE = kernel.vector_lane 
+
+        vlane_stride = 1
+        vlane_split_axis = 0
+        X_tile_size = [TILE]
+        X_tile_stride = [1]
+        X_tile_desc = mlir_common.MLIRMultiDimTile(X_tile_size, kernel.vector_lane, vlane_split_axis, vlane_stride)
+        X_tile_desc.set_tile_size_stride(X_tile_size, X_tile_stride)
+        X_tile_desc.set_name("X_buffer")
+        X_idx = [sympy.Symbol("index0")]
+
+        Y_tile_size = [TILE]
+        Y_tile_stride = [1]
+        Y_tile_desc = mlir_common.MLIRMultiDimTile(Y_tile_size, kernel.vector_lane, vlane_split_axis, vlane_stride)
+        Y_tile_desc.set_tile_size_stride(Y_tile_size, Y_tile_stride)
+        Y_tile_desc.set_name("Y_buffer")
+        Y_idx = [sympy.Symbol("index0")]
+
+        X_flat_mlir_shape = f"memref<{M}x{{DATA_STYPE}}>".replace('{DATA_STYPE}', 'f32')
+        Y_flat_mlir_shape = f"memref<{M}x{{DATA_STYPE}}>".replace('{DATA_STYPE}', 'f32')
+
+        kernel.render_options = dict(
+            KERNEL_NAME=self.name,  
+            kernel=kernel,  
+            M=M,  
+            TILE=TILE,  
+            X=X, 
+            Y=Y,  
+            X_idx=X_idx,  
+            Y_idx=Y_idx,  
+            X_tile_desc=X_tile_desc, 
+            Y_tile_desc=Y_tile_desc,  
+            X_flat_mlir_shape=X_flat_mlir_shape,  
+            Y_flat_mlir_shape=Y_flat_mlir_shape,  
+            DATA_STYPE="f32", 
+            input_reorder=self.input_reorder,  
+        )
+
+        kernel.epilogue_info = dict(
+            output_node=self.output_node.name, 
+            sram_var="Y_buffer",  
+            dram_var="Y",  
+            dram_tile_desc=Y_tile_desc, 
+        )
+
+        kernel.exception_nodes["Y"] = {"numel": Y.get_numel()}
+
+        code = self._template_from_string(TEMPLATE).render(**kernel.render_options)
+
+        kernel.add_loop_info([X.get_numel()], [kernel.vector_lane, kernel.vector_lane])
+
+        return code 
+```
+
+
+---
+
+## Step 2 — Add a Custom Lowering Function in `mlir_lowering.py`
+
+This function connects the ATen operator (`aten._foobar`) to the MLIR template by defining a custom lowering function.
+Inductor invokes it during the lowering stage to decide how `_foobar` should be implemented.
+The lowering is intentionally minimal and preserves the MLIR/template path, making it suitable for tutorial and testing scenarios.
+
+```
+def custom_foobar(a, *args, **kwargs):
+  
+    if isinstance(a, TensorBox):
+        a.realize()
+        layout = a.layout
+        mlir_template = MLIRFoobarTemplate([a], layout)
+        return mlir_template.generate().output_node()
+ 
+    return a
+```
+* `a` (first argument): the actual input tensor, typically wrapped in a TensorBox during lowering.
+
+* `isinstance(a, TensorBox)`: ensures we are in the expected Inductor IR path. If the input is already realized or of a different type, we skip template creation.
+
+* `a.realize()`: materializes the input so the template sees a concrete buffer/IR node (required for correct layout and shape metadata).
+
+* `layout = a.layout`: captures the Inductor layout (device, dtype, size, stride), which the MLIR template uses to construct memref types and tiling logic.
+
+* `MLIRFoobarTemplate([a], layout)`: instantiates the MLIR template with the input node and layout.
+
+* `generate().output_node()`: builds the template-backed Inductor IR node and returns it as the lowering result.
+
+* fallback (`return a`): if the input is not a `TensorBox`, we return it unchanged to avoid type errors and preserve correctness.
+
+This pattern is the standard “custom lowering function” shape you’ll reuse for other operators, with additional logic as the op becomes more complex.
 
 ---
 
