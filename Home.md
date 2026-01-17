@@ -1,4 +1,4 @@
-# How to add a New ATen Operator in PyTorchSim
+# How to add support for a new ATen Operator in PyTorchSim
 
 ---
 
