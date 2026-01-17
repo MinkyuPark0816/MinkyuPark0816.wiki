@@ -1,5 +1,7 @@
 # How to add a New ATen Operator in PyTorchSim
 
+---
+
 ## Overview
 
 This wiki describes how to add support for a new **ATen operator** in PyTorchSim’s **MLIR-based execution path**.
@@ -12,7 +14,24 @@ Although `_foobar` has trivial semantics, it still exercises the full integratio
 - registering the lowering
 - validating correctness with a test
 
-The same workflow applies to real-world ATen operators. Later sections discuss additional considerations such as shape inference, layout handling, multi-output ops, and fusion boundaries.
+The same workflow applies to real-world ATen operators.
+
+
+---
+
+## Expected Background
+
+This guide assumes basic familiarity with:
+
+- PyTorch ATen operators
+- PyTorchSim’s MLIR frontend
+- Python-based code generation templates
+
+No prior experience writing MLIR is required.
+
+> **Note**  
+> If you are implementing a performance-critical or semantically complex operator (e.g. attention), read the later sections on pitfalls and real-world extensions carefully.
+
 
 ---
 
@@ -453,17 +472,4 @@ def custom_foobar(a, *args, **kwargs):
 
 This pattern is the standard “custom lowering function” shape you’ll reuse for other operators, with additional logic as the op becomes more complex.
 
----
 
-## Expected Background
-
-This guide assumes basic familiarity with:
-
-- PyTorch ATen operators
-- PyTorchSim’s MLIR frontend
-- Python-based code generation templates
-
-No prior experience writing MLIR is required.
-
-> **Note**  
-> If you are implementing a performance-critical or semantically complex operator (e.g. attention), read the later sections on pitfalls and real-world extensions carefully.
