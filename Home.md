@@ -4,76 +4,96 @@
 
 ## Overview
 
-This wiki describes how to add support for a new **ATen operator** in PyTorchSim’s **MLIR-based execution path**.
+PyTorchSim executes PyTorch programs by **lowering ATen operators into MLIR**,
+followed by backend-specific code generation and simulation.
+When PyTorch introduces a new ATen operator—or when PyTorchSim does not yet
+support an existing one—you must explicitly define how that operator is lowered.
 
-We use a dummy operator, `torch._foobar()`, as a minimal example.  
-Although `_foobar` has trivial semantics, it still exercises the full integration flow:
+This wiki explains how to add support for a new **ATen operator** in
+PyTorchSim’s **MLIR-based execution path**.
 
-- defining an MLIR template
-- adding a custom lowering
-- registering the lowering
-- validating correctness with a test
+We use a dummy operator, `torch._foobar()`, as a minimal, self-contained example.
+Although `_foobar` has trivial semantics, it still exercises the full
+integration workflow:
 
-The same workflow applies to real-world ATen operators.
+- defining an MLIR template  
+- adding a custom lowering  
+- registering the lowering  
+- validating correctness with a test  
 
-
----
-
-## Expected Background
-
-This guide assumes basic familiarity with:
-
-- PyTorch ATen operators
-- PyTorchSim’s MLIR frontend
-- Python-based code generation templates
-
-No prior experience writing MLIR is required.
-
-> **Note**  
-> If you are implementing a performance-critical or semantically complex operator (e.g. attention), read the later sections on pitfalls and real-world extensions carefully.
-
-
----
-
-## Table of Contents
-- [Introduction](#Introduction)
-- [Toy Example: `_foobar` as a Dummy ATen Op](#toy-example-_foobar-as-a-dummy-aten-op)
-- [Step 1 — Create `mlir_<op>_template.py`](#step-1--create-mlir_op_templatepy)
-- [Step 2 — Add a Custom Lowering fuction in `mlir_lowering.py`](#step-2--add-a-custom-lowering-function-in-mlir_loweringpy)
-- [Step 3 — Register the Lowering via `lowerings.update(...)`](#step-3--register-the-lowering-via-loweringsupdate)
-- [Step 4 — Add a Test (`test_<op>.py`)](#step-4--add-a-test-test_oppy)
-<!-- - [Verifying the MLIR Output](#verifying-the-mlir-output) -->
-<!-- - [Extending to Real-World (Complex) ATen Ops](#extending-to-real-world-complex-aten-ops) -->
-<!-- - [Common Pitfalls and Edge Cases](#common-pitfalls-and-edge-cases) -->
-<!-- - [Checklist: When a Custom Lowering Is Necessary](#checklist-when-a-custom-lowering-is-necessary) -->
-- [Summary](#summary)
-
-
-
----
-
-
-
-## Introduction
-
-PyTorchSim executes PyTorch programs by **lowering ATen operators into MLIR**, followed by backend-specific code generation and simulation.
-
-When PyTorch introduces a new ATen operator—or when PyTorchSim does not yet support an existing one—you must explicitly define how that operator is lowered.
-
-This tutorial explains how to add such support using a simple, self-contained example.
-
-We intentionally use `torch._foobar()` as a toy operator because:
-
-- its semantics are simple,
-- it avoids shape and layout corner cases,
-- yet it still requires all integration steps needed by real operators.
-
+The same workflow applies to real-world ATen operators.  
 By the end of this guide, you will understand:
 
 - when a custom lowering is required,
 - how MLIR templates are structured in PyTorchSim,
 - how ATen operators are registered and dispatched,
-- how to validate your implementation using tests.
+- how to validate a new operator integration end-to-end.
+---
+## Background: How an ATen Operator Flows Through PyTorchSim
+
+Before diving into the step-by-step implementation, it helps to understand
+how an ATen operator flows through PyTorchSim’s MLIR-based pipeline.
+
+At a high level, adding support for a new ATen op means intercepting this flow
+at the lowering stage and redirecting it to a custom MLIR template.
+
+### Graph capture (`test_<op>.py`)
+
+When `torch.compile` captures a Python function, each `torch.<op>(...)` call
+is recorded in the graph as an ATen operator (`aten.<op>`).
+
+This is the first point where the operator becomes visible to the lowering
+pipeline and eligible for custom handling.
+
+### Lowering stage (`mlir_lowering.py`)
+
+During lowering, a custom function (e.g., `custom_<op>`) is invoked for
+`aten.<op>`.
+
+The lowering:
+- materializes inputs in Inductor IR if necessary,
+- constructs an MLIR template instance from `mlir_<op>_template.py`,
+- replaces the original ATen op with a template-backed Inductor IR node.
+
+This is the key hook where new ATen operator support is introduced.
+
+### Scheduling stage (`mlir_scheduling.py`)
+
+The template-backed node enters the scheduler and is routed through
+`codegen_template()`.
+
+At this stage:
+- scheduling decisions are applied,
+- the MLIR source code for the kernel is generated,
+- the kernel is prepared for registration.
+
+### Kernel registration (`define_kernel()`)
+
+The generated MLIR source (`src_code`) is registered as a compilable and
+cacheable kernel via the wrapper.
+
+After registration, the kernel becomes part of the code generation artifacts
+and can be reused across runs without regenerating MLIR.
+
+
+
+---
+
+## Table of Contents
+ 
+- [Toy Example: `_foobar` as a Dummy ATen Op](#toy-example-_foobar-as-a-dummy-aten-op)
+- [Step 1 — Create `mlir_<op>_template.py`](#step-1--create-mlir_op_templatepy)
+- [Step 2 — Add a Custom Lowering in `mlir_lowering.py`](#step-2--add-a-custom-lowering-in-mlir_loweringpy)
+  - [Step 2.1 — Define the Custom Lowering Function](#step-21--define-the-custom-lowering-function)
+  - [Step 2.2 — Register the Lowering via `loweringsupdate`](#step-22--register-the-lowering-via-loweringsupdate)
+- [Step 3 — Add a Test (`test_<op>.py`)](#step-3--add-a-test-test_oppy)
+- [Summary](#summary)
+<!-- - [Verifying the MLIR Output](#verifying-the-mlir-output) -->
+<!-- - [Extending to Real-World (Complex) ATen Ops](#extending-to-real-world-complex-aten-ops) -->
+<!-- - [Common Pitfalls and Edge Cases](#common-pitfalls-and-edge-cases) -->
+<!-- - [Checklist: When a Custom Lowering Is Necessary](#checklist-when-a-custom-lowering-is-necessary) -->
+
+
 
 
 
@@ -99,18 +119,6 @@ In our Python checks, `_foobar` behaves like a simple **copy/identity-style op**
 - the output has the same shape and dtype as the input
 - the output values match the input values
 
-This is exactly what we want for a tutorial: the semantics are simple, so any failure is likely due to
-integration issues (lowering/template/registration), not complicated math.
-
-### Why `_foobar` ?
-
-`_foobar` is intentionally a toy operator, but it goes through the same pipeline as real operators.
-So the steps in this wiki can be applied in the same way:
-
-1. create an MLIR template (`mlir_<op>_template.py`)
-2. implement a custom lowering (`mlir_lowering.py`)
-3. register it (`lowerings.update(...)`)
-4. add a test (`test_<op>.py`)
 
 Once you understand the full flow with `_foobar`, you can replace it with other ATen op and expand
 the lowering/template logic as needed.
@@ -439,37 +447,289 @@ class MLIRFoobarTemplate(MLIRTemplate):
 
 ---
 
-## Step 2 — Add a Custom Lowering Function in `mlir_lowering.py`
+## Step 2 — Add a Custom Lowering in `mlir_lowering.py`
 
-This function connects the ATen operator (`aten._foobar`) to the MLIR template by defining a custom lowering function.
-Inductor invokes it during the lowering stage to decide how `_foobar` should be implemented.
-The lowering is intentionally minimal and preserves the MLIR/template path, making it suitable for tutorial and testing scenarios.
+This step connects the ATen operator (`aten._foobar`) to the MLIR template.
+All changes in this step are made in **`mlir_lowering.py`**.
+
+It consists of two parts:
+1. defining the custom lowering function, and
+2. registering that function so Inductor actually uses it.
+
+---
+
+### Step 2.1 — Define the Custom Lowering Function
+
+The custom lowering function specifies **how `aten._foobar` should be lowered**
+during the Inductor lowering stage.
+
+For this tutorial, the lowering is intentionally minimal and preserves the
+MLIR/template path, making it suitable for testing and demonstration purposes.
 
 ```
 def custom_foobar(a, *args, **kwargs):
-  
     if isinstance(a, TensorBox):
         a.realize()
         layout = a.layout
         mlir_template = MLIRFoobarTemplate([a], layout)
         return mlir_template.generate().output_node()
- 
     return a
 ```
-* `a` (first argument): the actual input tensor, typically wrapped in a TensorBox during lowering.
 
-* `isinstance(a, TensorBox)`: ensures we are in the expected Inductor IR path. If the input is already realized or of a different type, we skip template creation.
+This function follows the standard pattern for custom lowerings:
 
-* `a.realize()`: materializes the input so the template sees a concrete buffer/IR node (required for correct layout and shape metadata).
+* `a` (first argument):
+The actual input tensor. During lowering, this is typically wrapped in a
+TensorBox.
 
-* `layout = a.layout`: captures the Inductor layout (device, dtype, size, stride), which the MLIR template uses to construct memref types and tiling logic.
+* `isinstance(a, TensorBox)`:
+Ensures we are operating in the expected Inductor IR path. If the input is not
+a TensorBox, we skip template creation.
 
-* `MLIRFoobarTemplate([a], layout)`: instantiates the MLIR template with the input node and layout.
+* `a.realize()`:
+Materializes the input so the MLIR template sees a concrete buffer / IR node.
+This is required to obtain correct shape, stride, and layout metadata.
 
-* `generate().output_node()`: builds the template-backed Inductor IR node and returns it as the lowering result.
+* `layout = a.layout`:
+Captures the Inductor layout information (device, dtype, size, stride), which
+the MLIR template uses to construct memref types and tiling logic.
 
-* fallback (`return a`): if the input is not a `TensorBox`, we return it unchanged to avoid type errors and preserve correctness.
+* `MLIRFoobarTemplate([a], layout)`:
+Instantiates the MLIR template with the input node and its layout.
 
-This pattern is the standard “custom lowering function” shape you’ll reuse for other operators, with additional logic as the op becomes more complex.
+`generate().output_node()`:
+Builds the template-backed Inductor IR node and returns it as the lowering
+result.
 
+Fallback (`return a`):
+If the input is not a TensorBox, the function returns it unchanged. This
+avoids type errors and preserves correctness in unexpected call paths.
+
+This pattern is the baseline shape you will reuse for other operators, adding
+more logic as the operator becomes more complex.
+
+---
+
+### Step 2.2 — Register the Lowering via `lowerings.update(...)`
+
+Defining the lowering function alone is not enough.
+It must be registered so that Inductor actually invokes it.
+
+```
+lowerings.update({getattr(aten._foobar, overload): custom_foobar for overload in aten._foobar.overloads()})
+```
+The `lowerings` table is consulted by Inductor during the lowering phase.
+When the ATen graph contains `aten._foobar`, Inductor looks up the operator in
+this table and invokes `custom_foobar` instead of the default lowering.
+
+Using `aten._foobar.overloads()` ensures that all overload variants of the
+operator are covered, even if multiple signatures exist.
+
+This is the wiring step that activates the MLIR template path defined in
+Step 1 and implemented in Step 2.1.
+
+---
+## Step 3 — Add a Test (`test_<op>.py`)
+
+This step validates the custom lowering end-to-end.
+The test ensures that the operator is correctly captured, lowered, compiled,
+and executed through the PyTorchSim MLIR path.
+
+### Test helper for correctness
+
+Defines a small helper function that compares the compiled output against a
+CPU reference result and reports pass/fail status.
+This helper can be reused across multiple operator tests.
+
+```
+import torch
+import torch._dynamo
+
+def test_result(name, out, cpu_out, rtol=1e-4, atol=1e-4):
+    if torch.allclose(out.cpu(), cpu_out, rtol=rtol, atol=atol):
+        message = f"|{name} Test Passed|"
+        print("-" * len(message))
+        print(message)
+        print("-" * len(message))
+    else:
+        message = f"|{name} Test Failed|"
+        print("-" * len(message))
+        print(message)
+        print("-" * len(message))
+        print("custom out: ", out.cpu())
+        print("cpu out: ", cpu_out)
+        exit(1)
+```
+
+### Define a small wrapper function
+
+Defines a minimal wrapper function (vector_foobar) that calls
+torch._foobar(a).
+
+This function is what torch.compile captures into the graph, making it the
+entry point for Dynamo → ATen → Inductor → custom lowering.
+
+```
+def test_foobar(device, size=(128, 128)):
+    def vector_foobar(a):
+        return torch._foobar(a)
+```
+
+### Create input and compile
+
+Creates a random input tensor and compiles the wrapper function using
+torch.compile(dynamic=False).
+
+This ensures the execution path goes through:
+Dynamo → ATen → Inductor → custom lowering → MLIR template.
+
+```
+    x = torch.randn(size).to(device=device)
+    opt_fn = torch.compile(dynamic=False)(vector_foobar)
+    res = opt_fn(x)
+```
+
+### Run and verify
+
+Executes the compiled function and compares the result against a reference
+output.
+
+For _foobar, the reference output is simply the input tensor moved to CPU,
+since the operator behaves like an identity op.
+
+```
+    out = x.cpu()
+    test_result("Foobar", res, out)
+```
+
+### CLI entry point and device setup
+
+Defines the command-line entry point for the test.
+This section:
+
+sets up the custom PyTorchSim device and runner,
+
+parses shape arguments,
+
+runs the test across multiple input sizes to increase coverage.
+
+```
+if __name__ == "__main__":
+    import os
+    import sys
+    import argparse
+    sys.path.append(os.environ.get('TORCHSIM_DIR', default='/workspace/PyTorchSim'))
+
+    parser = argparse.ArgumentParser(description="Run Foobar test with dynamic shape")
+    parser.add_argument('--shape', type=str, default="(512,768)")
+    args = parser.parse_args()
+    shape = tuple(map(int, args.shape.strip('()').split(',')))
+
+    from Scheduler.scheduler import PyTorchSimRunner
+    module = PyTorchSimRunner.setup_device()
+    device = module.custom_device()
+    test_foobar(device, (1, 1))
+    test_foobar(device, (47, 10))
+    test_foobar(device, (128, 128))
+    test_foobar(device, shape)
+```
+
+### Adapting this test for a new operator
+
+When adding tests for a different ATen operator:
+
+* Replace vector_foobar with vector_<op> and call torch.<op>(...).
+
+* Update the reference computation to match the expected semantics.
+
+* Choose a various set of shapes that cover typical and edge cases
+(e.g., small sizes, non-square shapes, larger inputs).
+
+Full `test_foobar.py`
+Copy-paste the full reference implementation below to create `test_foobar.py`.
+
+```
+import torch
+import torch._dynamo
+
+def test_result(name, out, cpu_out, rtol=1e-4, atol=1e-4):
+    if torch.allclose(out.cpu(), cpu_out, rtol=rtol, atol=atol):
+        message = f"|{name} Test Passed|"
+        print("-" * len(message))
+        print(message)
+        print("-" * len(message))
+    else:
+        message = f"|{name} Test Failed|"
+        print("-" * len(message))
+        print(message)
+        print("-" * len(message))
+        print("custom out: ", out.cpu())
+        print("cpu out: ", cpu_out)
+        exit(1)
+
+def test_foobar(device, size=(128, 128)):
+    def vector_foobar(a):
+        return torch._foobar(a)
+
+    x = torch.randn(size).to(device=device)
+    opt_fn = torch.compile(dynamic=False)(vector_foobar)
+    res = opt_fn(x)
+
+    out = x.cpu()
+    test_result("Foobar", res, out)
+
+
+if __name__ == "__main__":
+    import os
+    import sys
+    import argparse
+    sys.path.append(os.environ.get('TORCHSIM_DIR', default='/workspace/PyTorchSim'))
+
+    parser = argparse.ArgumentParser(description="Run Foobar test with dynamic shape")
+    parser.add_argument('--shape', type=str, default="(512,768)")
+    args = parser.parse_args()
+    shape = tuple(map(int, args.shape.strip('()').split(',')))
+
+    from Scheduler.scheduler import PyTorchSimRunner
+    module = PyTorchSimRunner.setup_device()
+    device = module.custom_device()
+    test_foobar(device, (1, 1))
+    test_foobar(device, (47, 10))
+    test_foobar(device, (128, 128))
+    test_foobar(device, shape)
+```
+---
+## Summary
+
+To add support for a new ATen operator in PyTorchSim’s MLIR path, you:
+
+1. define an MLIR template (`mlir_<op>_template.py`),
+2. implement and register a custom lowering in `mlir_lowering.py`,
+3. validate the integration with a dedicated test (`test_<op>.py`).
+
+During testing, `torch.compile` captures the operator into the ATen graph.
+The custom lowering replaces the ATen op with a template-backed Inductor IR node,
+which then flows through scheduling, MLIR code generation, and kernel
+registration before execution.
+
+The `_foobar` example illustrates the complete integration flow for adding a new
+ATen operator in PyTorchSim. You can use this example as a reference when
+extending PyTorchSim to support additional ATen operators. For operators with
+more complex semantics, refer to the follow-up documentation for guidance on
+advanced lowering, layout handling, and performance considerations.
+
+
+
+---
+## Expected Background
+
+This guide assumes basic familiarity with:
+
+- PyTorch ATen operators
+- PyTorchSim’s MLIR frontend
+- Python-based code generation templates
+
+
+> **Note**  
+> If you are implementing a semantically complex operator (e.g. attention), read the later sections on pitfalls and real-world extensions carefully.
 
