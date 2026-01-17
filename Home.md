@@ -7,32 +7,27 @@
 PyTorchSim executes PyTorch programs by **lowering ATen operators into MLIR**,
 followed by backend-specific code generation and simulation.
 When PyTorch introduces a new ATen operator—or when PyTorchSim does not yet
-support an existing one—you must explicitly define how that operator is lowered.
-
+support an existing one—you must explicitly define how that operator is lowered and mapped onto the MLIR-based execution path.
 This wiki explains how to add support for a new **ATen operator** in
 PyTorchSim’s **MLIR-based execution path**.
 
-We use a dummy operator, `torch._foobar()`, as a minimal, self-contained example.
+We use a dummy operator, `torch._foobar()`, as a minimal example.
 Although `_foobar` has trivial semantics, it still exercises the full
 integration workflow:
 
-- defining an MLIR template  
-- adding a custom lowering  
-- registering the lowering  
-- validating correctness with a test  
+- Defining an MLIR template  
+- Adding a custom lowering  
+- Registering the lowering  
+- Validating correctness with a test  
 
-The same workflow applies to real-world ATen operators.  
-By the end of this guide, you will understand:
 
-- when a custom lowering is required,
-- how MLIR templates are structured in PyTorchSim,
-- how ATen operators are registered and dispatched,
-- how to validate a new operator integration end-to-end.
 ---
-## Background: How an ATen Operator Flows Through PyTorchSim
+## Background
 
 Before diving into the step-by-step implementation, it helps to understand
-how an ATen operator flows through PyTorchSim’s MLIR-based pipeline.
+how an ATen operator flows through PyTorchSim’s MLIR-based pipeline. At a high level, supporting a new ATen operator means intercepting the
+operator during the lowering stage and redirecting it to a custom MLIR template.
+Understanding this flow makes the implementation steps clearer.
 
 At a high level, adding support for a new ATen op means intercepting this flow
 at the lowering stage and redirecting it to a custom MLIR template.
@@ -142,7 +137,7 @@ Defines the core dependencies used to build an MLIR template, including:
 - shared utilities from `mlir_common`
 - symbolic helpers (e.g., `sympy`) for shape expressions
 
-```
+```python
 from typing import List, Optional
 import sympy
 
@@ -164,7 +159,7 @@ This template contains symbolic placeholders such as:
 
 These placeholders will be filled later via `kernel.render_options`.
 
-```
+```python
 TEMPLATE = r"""
 {{kernel.def_global_vars()}}
 
@@ -199,7 +194,7 @@ Initializes the template by calling the base class constructor to register:
 * tensor layout
 
 * optional input reordering behavior
-```
+```python
 class MLIRFoobarTemplate(MLIRTemplate):
     def __init__(self, input_nodes: List[IRNode], layout, input_reorder=None):
         # Initialize the MLIR template with the kernel name and input/output nodes.
@@ -212,7 +207,7 @@ Defines the main render entry point for the template.
 This method sets up the render signature and accepts optional hooks such as
 template buffer nodes or epilogue nodes.
 
-```
+```python
     def render(self,
                kernel: MLIRTemplateKernel,
                template_buffer_node = None,
@@ -228,7 +223,7 @@ Selects the output buffer, binds symbolic names for input (`X`) and output (`Y`)
 computes the problem size (`M`), and derives the tile size (`TILE`) from the kernel
 configuration.
 
-```
+```python
         if template_buffer_node is not None:
             self.output_node = template_buffer_node  
         if epilogue_nodes is not None and len(epilogue_nodes) > 0:
@@ -247,7 +242,7 @@ Builds multi-dimensional tile descriptors for the input and output tensors.
 Both tiles share the same loop index to express elementwise access.
 
 
-```
+```python
         vlane_stride = 1
         vlane_split_axis = 0
         X_tile_size = [TILE]
@@ -270,7 +265,7 @@ Both tiles share the same loop index to express elementwise access.
 
 Defines the memref type strings used in the MLIR template for both input and output.
 
-```
+```python
         X_flat_mlir_shape = f"memref<{M}x{{DATA_STYPE}}>".replace('{DATA_STYPE}', 'f32')
         Y_flat_mlir_shape = f"memref<{M}x{{DATA_STYPE}}>".replace('{DATA_STYPE}', 'f32')
 ```
@@ -281,7 +276,7 @@ Collects all symbolic values and configuration parameters into
 `kernel.render_options`. These options are later used to render the MLIR string
 template.
 
-```
+```python
         kernel.render_options = dict(
             KERNEL_NAME=self.name,  
             kernel=kernel,  
@@ -305,7 +300,7 @@ template.
 Records metadata related to output buffers and element counts, which is useful for
 exception handling and debugging.
 
-```
+```python
         kernel.epilogue_info = dict(
             output_node=self.output_node.name, 
             sram_var="Y_buffer",  
@@ -322,7 +317,7 @@ Renders the final MLIR code by substituting placeholders in the template and
 attaches loop-related metadata. 
 And returns the final MLIR string that will be consumed by the kernel.
 
-```
+```python
         code = self._template_from_string(TEMPLATE).render(**kernel.render_options)
         kernel.add_loop_info([X.get_numel()], [kernel.vector_lane, kernel.vector_lane])
 
@@ -333,7 +328,7 @@ And returns the final MLIR string that will be consumed by the kernel.
 
 Copy-paste the full reference implementation below to create `mlir_foobar_template.py`.
 
-```
+```python
 from typing import List, Optional
 import sympy
 
@@ -466,7 +461,7 @@ during the Inductor lowering stage.
 For this tutorial, the lowering is intentionally minimal and preserves the
 MLIR/template path, making it suitable for testing and demonstration purposes.
 
-```
+```python
 def custom_foobar(a, *args, **kwargs):
     if isinstance(a, TensorBox):
         a.realize()
@@ -515,7 +510,7 @@ more logic as the operator becomes more complex.
 Defining the lowering function alone is not enough.
 It must be registered so that Inductor actually invokes it.
 
-```
+```python
 lowerings.update({getattr(aten._foobar, overload): custom_foobar for overload in aten._foobar.overloads()})
 ```
 The `lowerings` table is consulted by Inductor during the lowering phase.
@@ -541,7 +536,7 @@ Defines a small helper function that compares the compiled output against a
 CPU reference result and reports pass/fail status.
 This helper can be reused across multiple operator tests.
 
-```
+```python
 import torch
 import torch._dynamo
 
@@ -583,7 +578,7 @@ torch.compile(dynamic=False).
 This ensures the execution path goes through:
 Dynamo → ATen → Inductor → custom lowering → MLIR template.
 
-```
+```python
     x = torch.randn(size).to(device=device)
     opt_fn = torch.compile(dynamic=False)(vector_foobar)
     res = opt_fn(x)
@@ -597,7 +592,7 @@ output.
 For _foobar, the reference output is simply the input tensor moved to CPU,
 since the operator behaves like an identity op.
 
-```
+```python
     out = x.cpu()
     test_result("Foobar", res, out)
 ```
@@ -613,7 +608,7 @@ parses shape arguments,
 
 runs the test across multiple input sizes to increase coverage.
 
-```
+```python
 if __name__ == "__main__":
     import os
     import sys
@@ -648,7 +643,7 @@ When adding tests for a different ATen operator:
 Full `test_foobar.py`
 Copy-paste the full reference implementation below to create `test_foobar.py`.
 
-```
+```python
 import torch
 import torch._dynamo
 
@@ -717,19 +712,4 @@ ATen operator in PyTorchSim. You can use this example as a reference when
 extending PyTorchSim to support additional ATen operators. For operators with
 more complex semantics, refer to the follow-up documentation for guidance on
 advanced lowering, layout handling, and performance considerations.
-
-
-
----
-## Expected Background
-
-This guide assumes basic familiarity with:
-
-- PyTorch ATen operators
-- PyTorchSim’s MLIR frontend
-- Python-based code generation templates
-
-
-> **Note**  
-> If you are implementing a semantically complex operator (e.g. attention), read the later sections on pitfalls and real-world extensions carefully.
 
