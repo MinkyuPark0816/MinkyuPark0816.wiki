@@ -3,13 +3,12 @@
 ---
 
 ## Overview
-
 PyTorchSim executes PyTorch programs by **lowering ATen operators into MLIR**,
 followed by backend-specific code generation and simulation.
-When PyTorch introduces a new ATen operator—or when PyTorchSim does not yet
-support an existing one—you must explicitly define how that operator is lowered and mapped onto the MLIR-based execution path.
-This wiki explains how to add support for a new **ATen operator** in
-PyTorchSim’s **MLIR-based execution path**.
+This wiki describes contributors through the process of adding support for **new
+ATen operators** by defining custom lowerings in PyTorchSim’s MLIR-based
+execution path.
+
 
 We use a dummy operator, `torch._foobar()`, as a minimal example.
 Although `_foobar` has trivial semantics, it still exercises the full
@@ -151,13 +150,14 @@ from PyTorchSimFrontend.mlir import mlir_common
 Defines the raw MLIR code as a string template.
 This template contains symbolic placeholders such as:
 
-* problem size (`{{ M }}`)
+* number of elements in X (`{{ M }}`)
 
 * tile size (`{{ TILE }}`)
 
 * input/output memref shapes
 
-These placeholders will be filled later via `kernel.render_options`.
+In this foobar example, the kernel performs 1D tiling over M and, within each tile, copies elements one by one from X to Y. It does not use SRAM buffers and does not emit DMA ops (MVIN/MVOUT) — all accesses are direct DRAM `memref.load`/`memref.store` operations. The placeholders are filled later via `kernel.render_options`. For more complex ATen ops (e.g., multi‑dimensional tiling, SRAM/DMA usage, prologue/epilogue fusion), see the next WIKI page.
+
 
 ```python
 TEMPLATE = r"""
@@ -165,7 +165,6 @@ TEMPLATE = r"""
 
 func.func @{{ KERNEL_NAME }} {{kernel.def_kernel(inputs=[X], outputs=[Y], names_str="X, Y", input_reorder=input_reorder)}} {
   %M_const = arith.constant {{ M }} : index
-  %TILE_const = arith.constant {{ TILE }} : index
   affine.for %index0 = 0 to {{ M }} step {{ TILE }} {
     affine.for %t = 0 to {{ TILE }} step 1 {
       %g = arith.addi %index0, %t : index
@@ -203,9 +202,7 @@ class MLIRFoobarTemplate(MLIRTemplate):
 
 ### Render entry point (`render`)
 
-Defines the main render entry point for the template.
-This method sets up the render signature and accepts optional hooks such as
-template buffer nodes or epilogue nodes.
+Defines the main render entry point for the template. It selects the output node (template buffer/epilogue), prepares tile descriptors and indices, fills `kernel.render_options`, and returns the rendered MLIR code.
 
 ```python
     def render(self,
@@ -220,7 +217,7 @@ template buffer nodes or epilogue nodes.
 ### Output selection and basic setup
 
 Selects the output buffer, binds symbolic names for input (`X`) and output (`Y`),
-computes the problem size (`M`), and derives the tile size (`TILE`) from the kernel
+computes the number of elements in X (`M`), and derives the tile size (`TILE`) from the kernel
 configuration.
 
 ```python
@@ -232,14 +229,14 @@ configuration.
         X = self.input_nodes[0]  
         Y = self.output_node 
 
-        M = Y.get_numel()  
+        M = X.get_numel()  
         TILE = kernel.vector_lane  
 ```
 
 ### Tile descriptors and indices
 
-Builds multi-dimensional tile descriptors for the input and output tensors.
-Both tiles share the same loop index to express elementwise access.
+Defines tile descriptors for the input and output tensors.
+A tile descriptor (`MLIRMultiDimTile`) is a small metadata object that captures a tile’s shape, stride, and vector‑lane mapping. It is later used to form SRAM buffer types, DMA parameters, and indexing decisions. In this _foobar example, both X and Y use 1D tiles of size TILE, and both are indexed by the same loop variable (`index0`) to represent elementwise copy.
 
 
 ```python
@@ -264,6 +261,8 @@ Both tiles share the same loop index to express elementwise access.
 ### Memref shape strings
 
 Defines the memref type strings used in the MLIR template for both input and output.
+A memref is MLIR’s memory reference type, it describes a buffer in memory by its shape and element type and optionally layout/stride information.
+For example, memref<128xf32> is a 1D buffer of 128 floats. In this foobar example, both X and Y are treated as 1D buffers, so we use memref<{M}xf32>:
 
 ```python
         X_flat_mlir_shape = f"memref<{M}x{{DATA_STYPE}}>".replace('{DATA_STYPE}', 'f32')
@@ -295,7 +294,7 @@ template.
         )
 ```
 
-### Epilogue and exception metadata
+### Epilogue 
 
 Records metadata related to output buffers and element counts, which is useful for
 exception handling and debugging.
@@ -308,18 +307,15 @@ exception handling and debugging.
             dram_tile_desc=Y_tile_desc, 
         )
 
-        kernel.exception_nodes["Y"] = {"numel": Y.get_numel()}
 ```
 
 ### Render MLIR and add loop metadata & Return
 
-Renders the final MLIR code by substituting placeholders in the template and
-attaches loop-related metadata. 
+Renders the final MLIR code by substituting placeholders in the template. 
 And returns the final MLIR string that will be consumed by the kernel.
 
 ```python
         code = self._template_from_string(TEMPLATE).render(**kernel.render_options)
-        kernel.add_loop_info([X.get_numel()], [kernel.vector_lane, kernel.vector_lane])
 
         return code
 ```
@@ -342,7 +338,6 @@ TEMPLATE = r"""
 
 func.func @{{ KERNEL_NAME }} {{kernel.def_kernel(inputs=[X], outputs=[Y], names_str="X, Y", input_reorder=input_reorder)}} {
   %M_const = arith.constant {{ M }} : index
-  %TILE_const = arith.constant {{ TILE }} : index
   affine.for %index0 = 0 to {{ M }} step {{ TILE }} {
     affine.for %t = 0 to {{ TILE }} step 1 {
       %g = arith.addi %index0, %t : index
@@ -384,7 +379,7 @@ class MLIRFoobarTemplate(MLIRTemplate):
         X = self.input_nodes[0] 
         Y = self.output_node  
 
-        M = Y.get_numel() 
+        M = X.get_numel() 
         TILE = kernel.vector_lane 
 
         vlane_stride = 1
@@ -430,11 +425,7 @@ class MLIRFoobarTemplate(MLIRTemplate):
             dram_tile_desc=Y_tile_desc, 
         )
 
-        kernel.exception_nodes["Y"] = {"numel": Y.get_numel()}
-
         code = self._template_from_string(TEMPLATE).render(**kernel.render_options)
-
-        kernel.add_loop_info([X.get_numel()], [kernel.vector_lane, kernel.vector_lane])
 
         return code 
 ```
@@ -463,31 +454,27 @@ MLIR/template path, making it suitable for testing and demonstration purposes.
 
 ```python
 def custom_foobar(a, *args, **kwargs):
-    if isinstance(a, TensorBox):
-        a.realize()
-        layout = a.layout
-        mlir_template = MLIRFoobarTemplate([a], layout)
-        return mlir_template.generate().output_node()
-    return a
+    a.realize()
+    layout = a.layout
+    mlir_template = MLIRFoobarTemplate([a], layout)
+    return mlir_template.generate().output_node()
 ```
 
 This function follows the standard pattern for custom lowerings:
 
 * `a` (first argument):
 The actual input tensor. During lowering, this is typically wrapped in a
-TensorBox.
-
-* `isinstance(a, TensorBox)`:
-Ensures we are operating in the expected Inductor IR path. If the input is not
-a TensorBox, we skip template creation.
+`TensorBox`, which is Inductor’s IR wrapper that carries the tensor along
+with its layout/metadata and deferred computation context.
 
 * `a.realize()`:
 Materializes the input so the MLIR template sees a concrete buffer / IR node.
-This is required to obtain correct shape, stride, and layout metadata.
+This is a safe default pattern to ensure shape/stride/layout metadata is available.
 
 * `layout = a.layout`:
-Captures the Inductor layout information (device, dtype, size, stride), which
-the MLIR template uses to construct memref types and tiling logic.
+Gets the Inductor layout object, which encapsulates device, dtype,
+shape (size), and stride information. The MLIR template uses this to build
+memref types and derive tiling/indexing behavior.
 
 * `MLIRFoobarTemplate([a], layout)`:
 Instantiates the MLIR template with the input node and its layout.
@@ -495,10 +482,6 @@ Instantiates the MLIR template with the input node and its layout.
 `generate().output_node()`:
 Builds the template-backed Inductor IR node and returns it as the lowering
 result.
-
-Fallback (`return a`):
-If the input is not a TensorBox, the function returns it unchanged. This
-avoids type errors and preserves correctness in unexpected call paths.
 
 This pattern is the baseline shape you will reuse for other operators, adding
 more logic as the operator becomes more complex.
