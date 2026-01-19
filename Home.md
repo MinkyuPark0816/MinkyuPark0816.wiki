@@ -101,11 +101,11 @@ and can be reused across runs without regenerating MLIR.
 
 From the PyTorch C++ API, `_foobar` has the following signature:
 
-* `at::_foobar(const Tensor& self, bool arg1=true, bool arg2=true, bool arg3=true)`
+* `at::_foobar(const Tensor& self, bool arg1=true, bool arg2=true)`
 
 In other words, it takes:
 - one input tensor (`self`)
-- three optional boolean flags (`arg1`, `arg2`, `arg3`)
+- three optional boolean flags (`arg1`, `arg2`)
 
 ### Behavior
 
@@ -185,17 +185,11 @@ func.func @{{ KERNEL_NAME }} {{kernel.def_kernel(inputs=[X], outputs=[Y], names_
 ### Template class definition & `__init__`
 
 Defines the `MLIRFoobarTemplate` class, which inherits from `MLIRTemplate`.
-Initializes the template by calling the base class constructor to register:
-* kernel name
+Initializes the template by calling the base class constructor to register.
 
-* input nodes
-
-* tensor layout
-
-* optional input reordering behavior
 ```python
 class MLIRFoobarTemplate(MLIRTemplate):
-    def __init__(self, input_nodes: List[IRNode], layout, input_reorder=None):
+    def __init__(self, input_nodes, layout, input_reorder=None):
         # Initialize the MLIR template with the kernel name and input/output nodes.
         super().__init__("kernel", input_nodes, layout, input_reorder)
 ```
@@ -354,7 +348,7 @@ func.func @{{ KERNEL_NAME }} {{kernel.def_kernel(inputs=[X], outputs=[Y], names_
 
 class MLIRFoobarTemplate(MLIRTemplate):
 
-    def __init__(self, input_nodes: List[IRNode], layout, input_reorder=None):
+    def __init__(self, input_nodes, layout, input_reorder=None):
         # Initialize the MLIR template with the kernel name and input/output nodes.
         super().__init__("kernel", input_nodes, layout, input_reorder)
 
@@ -439,8 +433,8 @@ This step connects the ATen operator (`aten._foobar`) to the MLIR template.
 All changes in this step are made in **`mlir_lowering.py`**.
 
 It consists of two parts:
-1. defining the custom lowering function, and
-2. registering that function so Inductor actually uses it.
+1. Defining the custom lowering function, and
+2. Registering that function so Inductor actually uses it.
 
 ---
 
@@ -580,16 +574,16 @@ since the operator behaves like an identity op.
     test_result("Foobar", res, out)
 ```
 
-### CLI entry point and device setup
+### `__main__`
 
 Defines the command-line entry point for the test.
 This section:
 
-sets up the custom PyTorchSim device and runner,
+* Sets up the custom PyTorchSim device and runner,
 
-parses shape arguments,
+* Parses shape arguments,
 
-runs the test across multiple input sizes to increase coverage.
+* Runs the test across multiple input sizes.
 
 ```python
 if __name__ == "__main__":
@@ -611,17 +605,6 @@ if __name__ == "__main__":
     test_foobar(device, (128, 128))
     test_foobar(device, shape)
 ```
-
-### Adapting this test for a new operator
-
-When adding tests for a different ATen operator:
-
-* Replace vector_foobar with vector_<op> and call torch.<op>(...).
-
-* Update the reference computation to match the expected semantics.
-
-* Choose a various set of shapes that cover typical and edge cases
-(e.g., small sizes, non-square shapes, larger inputs).
 
 Full `test_foobar.py`
 Copy-paste the full reference implementation below to create `test_foobar.py`.
@@ -681,9 +664,9 @@ if __name__ == "__main__":
 
 To add support for a new ATen operator in PyTorchSim’s MLIR path, you:
 
-1. define an MLIR template (`mlir_<op>_template.py`),
-2. implement and register a custom lowering in `mlir_lowering.py`,
-3. validate the integration with a dedicated test (`test_<op>.py`).
+1. Define an MLIR template (`mlir_<op>_template.py`),
+2. Implement and register a custom lowering in `mlir_lowering.py`,
+3. Validate the integration with a dedicated test (`test_<op>.py`).
 
 During testing, `torch.compile` captures the operator into the ATen graph.
 The custom lowering replaces the ATen op with a template-backed Inductor IR node,
