@@ -5,7 +5,7 @@
 ## Overview
 PyTorchSim executes PyTorch programs by **lowering ATen operators into MLIR**,
 followed by backend-specific code generation and simulation.
-This wiki describes contributors through the process of adding support for **new
+This wiki helps contributors through the process of adding support for **new
 ATen operators** by defining custom lowerings in PyTorchSim’s MLIR-based
 execution path.
 
