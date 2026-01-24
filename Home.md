@@ -127,16 +127,36 @@ from PyTorchSimFrontend.mlir import mlir_common
 ```
 
 ### MLIR string template
-Defines the raw MLIR kernel as a string template with placeholders that are filled at render time.
-In this `_foobar` implementation, the template:
 
-* Allocates SRAM buffers for `X` and `Y` via `def_sram_buffer`
-* Builds a 2D tiled loop nest over `M` and `N` using `affine.for` with steps `TILE_M` and `TILE_N`
-* Uses explicit DMA ops (`MVIN` / `MVOUT`) to move tiles between DRAM and SRAM
-* Performs the copy with `linalg.copy` inside the tile
+This template defines the raw **MLIR kernel** as a **Jinja-style string**, with placeholders such as `{{ M }}`, `{{ N }}`, `{{ TILE_M }}`, `{{ TILE_N }}`, and the tile descriptors (`X_tile_desc`, `Y_tile_desc`) are filled during `render()` via `kernel.render_options`. 
 
-Key placeholders include `{{ M }}`, `{{ N }}`, `{{ TILE_M }}`, `{{ TILE_N }}`, tile descriptors (`X_tile_desc`, `Y_tile_desc`), and kernel/signature helpers, all populated via `kernel.render_options` in `render()`.
+**In this `_foobar` implementation, the template:**
 
+Allocates SRAM buffers for `X` and `Y` with `def_sram_buffer`.
+Builds a 2D tiled loop nest over `M` and `N` using `affine.for` and step sizes `TILE_M`, `TILE_N`.
+Uses explicit DMA ops (`MVIN` / `MVOUT`) to move tiles between DRAM and SRAM.
+Copies data from `%X_buffer` to `%Y_buffer` using `vector.load` / `vector.store` (vectorized copy).
+
+**For each tile of size (`TILE_M`, `TILE_N`):**
+
+The tile is transferred via DMA from DRAM into SRAM (`%X_buffer`).
+The copy runs over rows (i increases by 1 each iteration).
+Each row is copied in chunks of `kernel.vector_lane` elements using `vector.load` / `vector.store`.
+If `TILE_N` = 128, one vector operation copies a whole row. 
+If `TILE_N` = 256, the row is copied in two vector chunks, etc. (`vector_lane` = 128)
+The tile is transferred via DMA back to DRAM (`%Y_buffer`).
+
+
+X_buffer and Y_buffer are placed in scratchpad (SPAD). Each tile is `TILE_M` * `TILE_N` elements, and each element is `f32` (4 bytes), so
+SPAD usage = 2 * TILE_M * TILE_N * 4 bytes
+Given scratchpad-size = 131072, we need:
+
+**2 * TILE_M * TILE_N * 4 <= 131072**
+
+Candidate sizes like (128,128), (64,256), and (32,512) fit. In practice, vector unit utilization was close to 100% across these, so a simple (128,128) tile was chosen.
+
+If you need to pick or extend MLIR ops used in the template, refer to the official MLIR dialect list: 
+[MLIR dialect](https://mlir.llvm.org/docs/Dialects/)
 
 ```python
 TEMPLATE = r"""
@@ -151,7 +171,12 @@ func.func @{{ KERNEL_NAME }} {{kernel.def_kernel(inputs=[X], outputs=[Y], names_
   affine.for %index0 = 0 to {{ M }} step {{ TILE_M }} {
     affine.for %index1 = 0 to {{ N }} step {{ TILE_N }} {
       {{ kernel.def_dma_op("MVIN", "X", X_idx, X_tile_desc, indent_size=6) }}
-      linalg.copy ins(%X_buffer : {{ X_tile_desc.get_mlir_shape(DATA_STYPE) }}) outs(%Y_buffer : {{ Y_tile_desc.get_mlir_shape(DATA_STYPE) }})
+      affine.for %i = 0 to {{ TILE_M }} {
+        affine.for %j = 0 to {{ TILE_N }} step {{ kernel.vector_lane }} {
+          %v = vector.load %X_buffer[%i, %j]  : {{ X_tile_desc.get_mlir_shape(DATA_STYPE) }}, vector<{{ kernel.vector_lane }}x{{ DATA_STYPE }}>
+          vector.store %v, %Y_buffer[%i, %j]  : {{ Y_tile_desc.get_mlir_shape(DATA_STYPE) }}, vector<{{ kernel.vector_lane }}x{{ DATA_STYPE }}>
+        }
+      }
       {{ kernel.def_dma_op("MVOUT", "Y", Y_idx, Y_tile_desc, indent_size=6) }}
     } { outer_loop=true }
   } { outer_loop=true }
@@ -202,8 +227,8 @@ Sets the output to template_buffer_node, binds X/Y, and reads the concrete shape
         M = X_tensor.size()[0]
         N = X_tensor.size()[1]
 
-        TILE_M = 8
-        TILE_N = 8
+        TILE_M = 128
+        TILE_N = 128
 ```
 
 ### Tile descriptors and indices
@@ -212,7 +237,7 @@ Defines 2D tile descriptors for `X` and `Y` using `MLIRMultiDimTile`, which capt
 Here, both tiles use `[TILE_M, TILE_N]` with explicit strides `[1, TILE_M]`, the input tile also carries the DRAM offset, and indexing is built from the 2D loop variables (`index0`, `index1`) multiplied by the DRAM strides of X/Y.
 
 ```python
-        vlane_stride = 8
+        vlane_stride = 1
         vlane_split_axis = 1
         X_tile_size = [TILE_M,TILE_N]
         X_tile_stride = [1, TILE_M]
@@ -291,9 +316,11 @@ import sympy
 from torch import empty_strided
 from PyTorchSimFrontend.mlir.mlir_template import MLIRTemplate, MLIRTemplateKernel
 from torch._inductor.ir import IRNode, Buffer
+from torch._inductor.virtualized import V
 from PyTorchSimFrontend.mlir import mlir_common
 from PyTorchSimFrontend import extension_config
 from pathlib import Path
+
 
 TEMPLATE = r"""
 {{kernel.def_global_vars()}}
@@ -307,7 +334,12 @@ func.func @{{ KERNEL_NAME }} {{kernel.def_kernel(inputs=[X], outputs=[Y], names_
   affine.for %index0 = 0 to {{ M }} step {{ TILE_M }} {
     affine.for %index1 = 0 to {{ N }} step {{ TILE_N }} {
       {{ kernel.def_dma_op("MVIN", "X", X_idx, X_tile_desc, indent_size=6) }}
-      linalg.copy ins(%X_buffer : {{ X_tile_desc.get_mlir_shape(DATA_STYPE) }}) outs(%Y_buffer : {{ Y_tile_desc.get_mlir_shape(DATA_STYPE) }})
+      affine.for %i = 0 to {{ TILE_M }} {
+        affine.for %j = 0 to {{ TILE_N }} step {{ kernel.vector_lane }} {
+          %v = vector.load %X_buffer[%i, %j]  : {{ X_tile_desc.get_mlir_shape(DATA_STYPE) }}, vector<{{ kernel.vector_lane }}x{{ DATA_STYPE }}>
+          vector.store %v, %Y_buffer[%i, %j]  : {{ Y_tile_desc.get_mlir_shape(DATA_STYPE) }}, vector<{{ kernel.vector_lane }}x{{ DATA_STYPE }}>
+        }
+      }
       {{ kernel.def_dma_op("MVOUT", "Y", Y_idx, Y_tile_desc, indent_size=6) }}
     } { outer_loop=true }
   } { outer_loop=true }
@@ -318,6 +350,7 @@ func.func @{{ KERNEL_NAME }} {{kernel.def_kernel(inputs=[X], outputs=[Y], names_
 class MLIRFoobarTemplate(MLIRTemplate):
 
     def __init__(self, input_nodes, layout, input_reorder=None):
+        # Initialize the MLIR template with the kernel name and input/output nodes.
         super().__init__("kernel", input_nodes, layout, input_reorder)
 
     def render(self,
@@ -329,9 +362,8 @@ class MLIRFoobarTemplate(MLIRTemplate):
                **kwargs):
 
         if template_buffer_node is not None:
-            self.output_node = template_buffer_node  
-        # if epilogue_nodes is not None and len(epilogue_nodes) > 0:
-        #     self.output_node = epilogue_nodes[-1]  
+            self.output_node = template_buffer_node
+  
 
         X = self.input_nodes[0] 
         Y = self.output_node 
@@ -340,10 +372,10 @@ class MLIRFoobarTemplate(MLIRTemplate):
         M = X_tensor.size()[0]
         N = X_tensor.size()[1]
 
-        TILE_M = 8
-        TILE_N = 8
+        TILE_M = 128
+        TILE_N = 128
 
-        vlane_stride = 8
+        vlane_stride = 1
         vlane_split_axis = 1
         X_tile_size = [TILE_M,TILE_N]
         X_tile_stride = [1, TILE_M]
@@ -374,7 +406,7 @@ class MLIRFoobarTemplate(MLIRTemplate):
             X_idx=X_idx,  
             Y_idx=Y_idx,  
             X_tile_desc=X_tile_desc, 
-            Y_tile_desc=Y_tile_desc,  
+            Y_tile_desc=Y_tile_desc,             
             DATA_STYPE="f32", 
             input_reorder=self.input_reorder,  
         )
@@ -389,8 +421,8 @@ class MLIRFoobarTemplate(MLIRTemplate):
         kernel.exception_nodes["Y"] = {"numel" : Y.get_numel()}
         code = self._template_from_string(TEMPLATE).render(**kernel.render_options)
         kernel.add_loop_info([kernel.render_options["M"], kernel.render_options["N"]], [kernel.render_options["TILE_M"], kernel.render_options["TILE_N"]])
-
         return code 
+
 
 ```
 
