@@ -104,15 +104,14 @@ the lowering/template logic as needed.
 
 ## Step 1 — Create `mlir_<op>_template.py`
 
-This step defines the MLIR template for the new ATen operator. In `_foobar`, the template is a minimal copy-style kernel that loads tiles of `X` into SRAM and writes them back to `Y` using explicit DMA ops and a tiled `affine.for` loop nest. The template sets up tile descriptors, indexing, and render options that drive code generation. We walk through the file top-down, highlighting the role of each section.
-
+This step defines the MLIR template for the new ATen operator. In `_foobar`, the template is a minimal copy‑style kernel that allocates `SRAM buffers` for `X` and `Y`, then uses a tiled `affine.for` loop to move an `X tile` into the `X_buffer` via `DMA`, copy it into `Y_buffer` with `vector.load/store`, and write the `Y tile` back to `DRAM`. The file also sets up tile descriptors, indexing, and render options that fill the Jinja placeholders used for code generation.
 
 ### File skeleton and imports  
 
 Pulls in the pieces needed to define and render an MLIR template, including:
 
 * The base `MLIRTemplate` / `MLIRTemplateKernel` classes for template codegen
-* IRNode and Buffer types from Inductor IR for node typing and output binding
+* `IRNode` from Inductor IR for node typing
 * MLIR helpers from `mlir_common` (e.g., tile descriptors)
 * `sympy` and `empty_strided` for shape/stride computations
 * A standard utility(`typing`) used by the template
@@ -122,7 +121,7 @@ from typing import List, Optional
 import sympy
 from torch import empty_strided
 from PyTorchSimFrontend.mlir.mlir_template import MLIRTemplate, MLIRTemplateKernel
-from torch._inductor.ir import IRNode, Buffer
+from torch._inductor.ir import IRNode
 from PyTorchSimFrontend.mlir import mlir_common
 ```
 
@@ -140,20 +139,20 @@ Copies data from `%X_buffer` to `%Y_buffer` using `vector.load` / `vector.store`
 **For each tile of size (`TILE_M`, `TILE_N`):**
 
 The tile is transferred via DMA from DRAM into SRAM (`%X_buffer`).
-The copy runs over rows (i increases by 1 each iteration).
-Each row is copied in chunks of `kernel.vector_lane` elements using `vector.load` / `vector.store`.
-If `TILE_N` = 128, one vector operation copies a whole row. 
-If `TILE_N` = 256, the row is copied in two vector chunks, etc. (`vector_lane` = 128)
-The tile is transferred via DMA back to DRAM (`%Y_buffer`).
+The copy runs over rows (`i` increases by 1 each iteration) and columns in vector-sized chunks(`j` increases by `kernel.vector_lane`).
+Each row is copied using `vector.load` / `vector.store` with `kernel.vector_lane` elements at a time.
+If `TILE_N` = 128, one vector operation copies a whole row;
+if `TILE_N` = 256, the row is copied in two vector chunks. (`vector_lane` = 128)
+The completed tile in `%Y_buffer` is transferred via DMA back to DRAM(the output tensor `Y`).
 
 
-X_buffer and Y_buffer are placed in scratchpad (SPAD). Each tile is `TILE_M` * `TILE_N` elements, and each element is `f32` (4 bytes), so
-SPAD usage = 2 * TILE_M * TILE_N * 4 bytes
+`X_buffer` and `Y_buffer` are placed in `scratchpad (SPAD)`. Each tile is `TILE_M` * `TILE_N` elements, and each element is `f32` (4 bytes), so
+`SPAD usage = 2 * TILE_M * TILE_N * 4 bytes`
 Given scratchpad-size = 131072, we need:
 
 **2 * TILE_M * TILE_N * 4 <= 131072**
 
-Candidate sizes like (128,128), (64,256), and (32,512) fit. In practice, vector unit utilization was close to 100% across these, so a simple (128,128) tile was chosen.
+Candidate sizes such as (128,128), (64,256), and (32,512), etc. fit. (128×128) had the lowest cycles and fewer tiles than options like (32×512). With vector utilization near 100% and low DMA activity, the kernel was compute‑bound, so reducing tile count mattered most. So we chose (128×128).
 
 If you need to pick or extend MLIR ops used in the template, refer to the official MLIR dialect list: 
 [MLIR dialect](https://mlir.llvm.org/docs/Dialects/)
@@ -200,7 +199,7 @@ class MLIRFoobarTemplate(MLIRTemplate):
 
 ### Render entry point (`render`)
 
-Defines the main render entry point for the template. It selects the output node, `prologue_nodes`/`epilogue_nodes` are only used for fusion scenarios and are not otherwise consumed in this kernel. The method then prepares tile descriptors and indices, fills `kernel.render_options`, and returns the rendered MLIR code.
+Defines the main render entry point for the template. It selects the output node, `epilogue_nodes`/`prologue_nodes` are only used for fusion scenarios and are not otherwise consumed in this kernel. The method then prepares tile descriptors and indices, fills `kernel.render_options`, and returns the rendered MLIR code.
 
 ```python
     def render(self,
@@ -214,7 +213,7 @@ Defines the main render entry point for the template. It selects the output node
 
 ### Output selection and basic setup
 
-Sets the output to template_buffer_node, binds X/Y, and reads the concrete shape by creating an `empty_strided` tensor from `X.layout` to extract `M` and `N`. Tile sizes are then fixed to `TILE_M = 8` and `TILE_N = 8` for this template.
+Binds `X` and `Y`, then materializes an `empty_strided` tensor from `X.layout` to read the concrete shape and derive `M` and `N`. For this template, tile sizes are fixed to `TILE_M = 128` and `TILE_N = 128`.
 
 ```python
         if template_buffer_node is not None:
@@ -233,8 +232,7 @@ Sets the output to template_buffer_node, binds X/Y, and reads the concrete shape
 
 ### Tile descriptors and indices
 
-Defines 2D tile descriptors for `X` and `Y` using `MLIRMultiDimTile`, which captures tile shape, vector-lane mapping, and stride metadata for SRAM/DMA generation.
-Here, both tiles use `[TILE_M, TILE_N]` with explicit strides `[1, TILE_M]`, the input tile also carries the DRAM offset, and indexing is built from the 2D loop variables (`index0`, `index1`) multiplied by the DRAM strides of X/Y.
+Defines 2D tile descriptors for `X` and `Y` using `MLIRMultiDimTile`. Each descriptor records the tile shape, vector‑lane mapping (`vlane_split_axis`, `vlane_stride`), and stride metadata that drive SRAM/DMA codegen. Here both tiles use `[TILE_M, TILE_N]` with explicit strides `[1, TILE_M]`. `vlane_split_axis` selects which axis is lane‑mapped, and `vlane_stride` sets the per‑lane spacing. This lane mapping is used when generating DMA metadata and when interpreting the SPAD layout for vectorized access. The input tile also carries the DRAM offset, and indexing is built from the 2D loop variables (`index0`, `index1`) multiplied by the DRAM strides of `X`/`Y`.
 
 ```python
         vlane_stride = 1
@@ -315,11 +313,8 @@ from typing import List, Optional
 import sympy
 from torch import empty_strided
 from PyTorchSimFrontend.mlir.mlir_template import MLIRTemplate, MLIRTemplateKernel
-from torch._inductor.ir import IRNode, Buffer
-from torch._inductor.virtualized import V
+from torch._inductor.ir import IRNode
 from PyTorchSimFrontend.mlir import mlir_common
-from PyTorchSimFrontend import extension_config
-from pathlib import Path
 
 
 TEMPLATE = r"""
@@ -350,7 +345,6 @@ func.func @{{ KERNEL_NAME }} {{kernel.def_kernel(inputs=[X], outputs=[Y], names_
 class MLIRFoobarTemplate(MLIRTemplate):
 
     def __init__(self, input_nodes, layout, input_reorder=None):
-        # Initialize the MLIR template with the kernel name and input/output nodes.
         super().__init__("kernel", input_nodes, layout, input_reorder)
 
     def render(self,
@@ -458,7 +452,7 @@ def custom_foobar(a, *args, **kwargs):
 
 This function follows the standard pattern for custom lowerings:
 
-* `a` (first argument):
+* `a`:
 The actual input tensor. During lowering, this is typically wrapped in a
 `TensorBox`, which is Inductor’s IR wrapper that carries the tensor along
 with its layout/metadata and deferred computation context.
@@ -538,7 +532,7 @@ Defines a minimal wrapper function `vector_foobar` that calls
 This function is what `torch.compile` captures into the graph, making it the
 entry point for FX Graph → ATen → Inductor → custom lowering.
 
-```
+```python
 def test_foobar(device, size=(128, 128)):
     def vector_foobar(a):
         return torch._foobar(a)
